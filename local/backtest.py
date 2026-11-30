@@ -32,6 +32,10 @@ WHAT THIS ENGINE REPLACES (and how it may differ from TQX)
   * --placebo N reruns each combo N times ranking the SAME catalyst-eligible names
     randomly: p_net_vs_placebo = share of random runs that matched the composite score.
   * Calendar: trading days of SPY (us) / 2800.HK (hk).
+  * psr = probability the true Sharpe is above zero given the track record's length, skew
+    and fat tails. dsr (deflated Sharpe) raises that bar to the Sharpe the best of
+    --trials zero-skill settings would reach by luck; below ~0.95, the best setting may
+    just be the luckiest one.
 
 CATALYST DATES (--events CSV)
   Columns: symbol, event_date            required
@@ -54,6 +58,7 @@ import random
 import sys
 import types
 from pathlib import Path
+from statistics import NormalDist
 from types import SimpleNamespace
 
 import numpy as np
@@ -315,12 +320,57 @@ def run(panel, days, start, end, top_n, rebal, stop_on, events, capital, slippag
 
 
 # ------------------------------------------------------------------ scoring
+def daily_returns(res, capital):
+    """Daily strategy returns, including day one measured against the starting capital."""
+    eq = pd.Series(res["equity"], dtype=float)
+    return pd.concat([pd.Series([eq.iloc[0] / capital - 1]), eq.pct_change().dropna()],
+                     ignore_index=True)
+
+
+def probabilistic_sharpe(rets, sr_benchmark=0.0):
+    """Probability that the true (per-day) Sharpe ratio exceeds sr_benchmark, given the
+    sample length, skew and fat tails of the returns (Bailey & Lopez de Prado, 2012).
+    A short or fat-tailed track record needs a higher Sharpe to be convincing."""
+    rets = pd.Series(rets, dtype=float).dropna()
+    n, sd = len(rets), rets.std()
+    if n < 3 or not sd > 0:
+        return 0.5
+    sr = rets.mean() / sd
+    skew = float(rets.skew()) if n > 2 else 0.0
+    kurt = float(rets.kurt()) + 3.0 if n > 3 else 3.0          # pandas gives excess kurtosis
+    var = 1 - skew * sr + (kurt - 1) / 4 * sr ** 2
+    if not var > 0:
+        return 0.5
+    return NormalDist().cdf((sr - sr_benchmark) * math.sqrt(n - 1) / math.sqrt(var))
+
+
+EULER_GAMMA = 0.5772156649
+
+
+def expected_max_sharpe(n_trials, sharpe_variance):
+    """Sharpe ratio the best of n_trials would show by luck alone, if every trial had a
+    true Sharpe of zero and their estimates varied with sharpe_variance."""
+    if n_trials <= 1 or not sharpe_variance > 0:
+        return 0.0
+    z = NormalDist().inv_cdf
+    return math.sqrt(sharpe_variance) * ((1 - EULER_GAMMA) * z(1 - 1 / n_trials)
+                                         + EULER_GAMMA * z(1 - 1 / (n_trials * math.e)))
+
+
+def deflated_sharpe(rets, n_trials, trial_sharpes):
+    """Probabilistic Sharpe against the best-of-n_trials luck threshold (Bailey & Lopez de
+    Prado, 2014). trial_sharpes are the per-day Sharpe ratios of every setting tried; use
+    the count of ALL settings ever tried for n_trials, not just this sweep's."""
+    v = float(np.var(trial_sharpes, ddof=1)) if len(trial_sharpes) > 1 else 0.0
+    return probabilistic_sharpe(rets, expected_max_sharpe(n_trials, v))
+
+
 def metrics(res, capital):
     eq = pd.Series(res["equity"], dtype=float)
     net = eq.iloc[-1] / capital - 1.0
     years = len(eq) / 252.0
     ann = (1 + net) ** (1 / years) - 1 if years > 0 and net > -1 else -1.0
-    rets = pd.concat([pd.Series([eq.iloc[0] / capital - 1]), eq.pct_change().dropna()])
+    rets = daily_returns(res, capital)
     sd = rets.std()
     sharpe = rets.mean() / sd * math.sqrt(252) if sd > 0 else 0.0
     max_dd = float((eq / eq.cummax().clip(lower=capital) - 1).min())
@@ -333,6 +383,7 @@ def metrics(res, capital):
     calmar = ann / abs(max_dd) if abs(max_dd) > 1e-9 else 0.0
     lit, inner, norm = PIPE.gatc(net, pf, win_rate, sharpe, max_dd, calmar)
     return {"net_yield": round(net, 4), "annualised": round(ann, 4), "sharpe": round(sharpe, 4),
+            "psr": round(probabilistic_sharpe(rets), 4),
             "max_dd": round(max_dd, 4), "profit_factor": round(pf, 4),
             "win_rate": round(win_rate, 4), "risk_adj_calmar": round(calmar, 4),
             "round_trips": len(pnl), "gatc_literal": round(lit, 5),
@@ -359,6 +410,9 @@ def main():
     ap.add_argument("--slippage", type=float, default=0.001)
     ap.add_argument("--commission", type=float, default=0.0)
     ap.add_argument("--out", default=str(HERE / "results" / "sweep.jsonl"))
+    ap.add_argument("--trials", type=int, default=None,
+                    help="settings tried in total, for the deflated Sharpe (default: grid size)."
+                         " Count earlier sweeps too, or the luck threshold is set too low")
     a = ap.parse_args()
 
     start = int(pd.Timestamp(a.start).strftime("%Y%m%d"))
@@ -388,6 +442,7 @@ def main():
 
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
+    rows, row_rets = [], []
     for k, (n, r, s) in enumerate(grid, 1):
         args = (panel, days, start, end, n, r, s == "on", events,
                 a.capital, a.slippage, a.commission, membership)
@@ -424,9 +479,22 @@ def main():
                "catalyst_hits": res["cat_hits"], "pre_earnings_hits": res["cat_pre"],
                "universe_file": Path(a.universe).name, "universe_size": len(stock_prices),
                "slippage": a.slippage, "commission": a.commission}
-        with out.open("a") as fh:
-            fh.write(json.dumps(row) + "\n")
+        rows.append(row)
+        row_rets.append(daily_returns(res, a.capital))
         print(f"[{k}/{len(grid)}] {json.dumps(row)}", flush=True)
+
+    # Deflated Sharpe: picking the best of many settings inflates its Sharpe by luck, so
+    # each row is judged against what the best of n_trials zero-skill settings would show.
+    n_trials = max(a.trials or len(grid), len(grid))
+    trial_sr = [float(x.mean() / x.std()) if x.std() > 0 else 0.0 for x in row_rets]
+    with out.open("a") as fh:
+        for row, x in zip(rows, row_rets):
+            row["n_trials"] = n_trials
+            row["dsr"] = round(deflated_sharpe(x, n_trials, trial_sr), 4)
+            fh.write(json.dumps(row) + "\n")
+    best = max(rows, key=lambda x: x["sharpe"])
+    print(f"[local] best Sharpe {best['label']}: sharpe={best['sharpe']} psr={best['psr']} "
+          f"dsr={best['dsr']} over {n_trials} trials", flush=True)
 
 
 if __name__ == "__main__":

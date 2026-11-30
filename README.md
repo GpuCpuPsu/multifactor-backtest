@@ -65,7 +65,9 @@ Putting either look-ahead bug back makes its tests fail, so the protection is ch
 | SPY buy-and-hold | +58% | +35% | — |
 | Universe equal-weight | +44% | +56% | — |
 
-**p** is the share of the 50 random-pick runs that did at least as well as the strategy. All figures, tables and charts come from the same run (`python local/make_charts.py --refresh`); rerunning later can shift them slightly as Yahoo revises its price history.
+**p** is the share of the 50 random-pick runs that did at least as well as the strategy.
+
+**Is the best setting real, or just the luckiest?** Every sweep row also reports `psr`, the probability that the true Sharpe ratio is above zero given how long the test ran and how fat-tailed the returns were, and `dsr`, the deflated Sharpe ratio. The deflated Sharpe raises the bar to the Sharpe that the best of `--trials` settings would reach by pure luck ([Bailey & López de Prado, 2014](https://doi.org/10.3905/jpm.2014.40.5.094)). Pass every setting ever tried, not just this sweep's, as `--trials`. A `dsr` below about 0.95 means the winning setting may simply be the luckiest one. All figures, tables and charts come from the same run (`python local/make_charts.py --refresh`); rerunning later can shift them slightly as Yahoo revises its price history.
 
 ## Side studies
 
@@ -80,13 +82,13 @@ Putting either look-ahead bug back makes its tests fail, so the protection is ch
 ## Tests
 
 ```bash
-pytest          # 52 tests, offline, about 2 seconds
+pytest          # 58 tests, offline, a few seconds
 ```
 
 | Folder | Covers |
 |---|---|
 | `tests/bias/` | look-ahead in signals, survivorship, earnings timestamp mapping |
-| `tests/strategy/` | engine: fills and slippage, position sizing, delistings, placebo, benchmark; performance metrics (return, Sharpe, drawdown, win rate, profit factor) |
+| `tests/strategy/` | engine: fills and slippage, position sizing, delistings, placebo, benchmark; performance metrics (return, Sharpe, drawdown, win rate, profit factor), probabilistic and deflated Sharpe |
 | `tests/spy/` | 30-day level rules (bounce / break / failed break) and the significance test |
 | `tests/tech/` | big-mover features use only the prior close; cause attribution |
 
