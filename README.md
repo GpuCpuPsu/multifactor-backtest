@@ -80,13 +80,13 @@ Putting either look-ahead bug back makes its tests fail, so the protection is ch
 ## Tests
 
 ```bash
-pytest          # 45 tests, offline, about 2 seconds
+pytest          # 52 tests, offline, about 2 seconds
 ```
 
 | Folder | Covers |
 |---|---|
 | `tests/bias/` | look-ahead in signals, survivorship, earnings timestamp mapping |
-| `tests/strategy/` | engine: fills and slippage, position sizing, delistings, placebo, benchmark |
+| `tests/strategy/` | engine: fills and slippage, position sizing, delistings, placebo, benchmark; performance metrics (return, Sharpe, drawdown, win rate, profit factor) |
 | `tests/spy/` | 30-day level rules (bounce / break / failed break) and the significance test |
 | `tests/tech/` | big-mover features use only the prior close; cause attribution |
 
